@@ -1,0 +1,44 @@
+{
+  "name": "email-whatsapp-service",
+  "version": "1.0.0",
+  "description": "Production-grade email summarization and WhatsApp notification service",
+  "private": true,
+  "workspaces": [
+    "services/*",
+    "frontend"
+  ],
+  "scripts": {
+    "install:all": "npm install && npm run install:services && npm run install:frontend",
+    "install:services": "cd services/api-gateway && npm install && cd ../email-processor && npm install && cd ../whatsapp-service && npm install && cd ../ai-summarizer && npm install",
+    "install:frontend": "cd frontend && npm install",
+    "dev": "concurrently \"npm run dev:api\" \"npm run dev:email\" \"npm run dev:whatsapp\" \"npm run dev:ai\" \"npm run dev:frontend\"",
+    "dev:api": "cd services/api-gateway && npm run dev",
+    "dev:email": "cd services/email-processor && npm run dev",
+    "dev:whatsapp": "cd services/whatsapp-service && npm run dev",
+    "dev:ai": "cd services/ai-summarizer && npm run dev",
+    "dev:frontend": "cd frontend && npm run dev",
+    "build": "npm run build:services && npm run build:frontend",
+    "build:services": "cd services/api-gateway && npm run build && cd ../email-processor && npm run build && cd ../whatsapp-service && npm run build && cd ../ai-summarizer && npm run build",
+    "build:frontend": "cd frontend && npm run build",
+    "docker:build": "docker-compose build",
+    "docker:up": "docker-compose up -d",
+    "docker:down": "docker-compose down",
+    "k8s:deploy": "kubectl apply -f k8s/",
+    "test": "npm run test:services && npm run test:frontend",
+    "test:services": "cd services/api-gateway && npm test && cd ../email-processor && npm test && cd ../whatsapp-service && npm test && cd ../ai-summarizer && npm test",
+    "test:frontend": "cd frontend && npm test"
+  },
+  "keywords": [
+    "email",
+    "whatsapp",
+    "summarization",
+    "ai",
+    "microservices",
+    "cloud"
+  ],
+  "author": "",
+  "license": "MIT",
+  "devDependencies": {
+    "concurrently": "^8.2.2"
+  }
+}

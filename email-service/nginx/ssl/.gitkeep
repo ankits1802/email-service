@@ -1,0 +1,4 @@
+# Place SSL certificates here
+# After obtaining certificates, add:
+# - fullchain.pem
+# - privkey.pem

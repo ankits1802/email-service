@@ -1,0 +1,282 @@
+import OpenAI from 'openai';
+import Anthropic from '@anthropic-ai/sdk';
+import { DatabaseConnection, AppDataSource } from './database/connection';
+import { RedisClient } from './utils/redis';
+import { RabbitMQConnection } from './utils/rabbitmq';
+import { logger } from './utils/logger';
+import { config } from './config';
+import { EmailLog, EmailStatus } from './entities/EmailLog';
+import { User } from './entities/User';
+
+class AISummarizerService {
+  private openai?: OpenAI;
+  private anthropic?: Anthropic;
+
+  async start(): Promise<void> {
+    try {
+      logger.info('Starting AI Summarizer Service...');
+
+      // Initialize AI clients
+      if (config.openai.apiKey) {
+        this.openai = new OpenAI({ apiKey: config.openai.apiKey });
+        logger.info('OpenAI client initialized');
+      }
+
+      if (config.anthropic.apiKey) {
+        this.anthropic = new Anthropic({ apiKey: config.anthropic.apiKey });
+        logger.info('Anthropic client initialized');
+      }
+
+      if (!this.openai && !this.anthropic) {
+        throw new Error('No AI provider configured');
+      }
+
+      // Initialize connections
+      await DatabaseConnection.initialize();
+      await RedisClient.connect();
+      await RabbitMQConnection.connect();
+
+      // Start consuming summarization queue
+      await this.startConsumer();
+
+      logger.info('✅ AI Summarizer Service started successfully');
+    } catch (error) {
+      logger.error('Failed to start AI Summarizer Service:', error);
+      process.exit(1);
+    }
+  }
+
+  private async startConsumer(): Promise<void> {
+    await RabbitMQConnection.consume(
+      config.rabbitmq.queues.summarization,
+      async (message: any) => {
+        try {
+          if (message.type === 'summarize_email') {
+            await this.summarizeEmail(message.emailId, message.userId);
+          } else if (message.type === 'generate_draft') {
+            await this.generateDraft(message.emailId, message.userId, message.context);
+          }
+        } catch (error) {
+          logger.error('Error processing summarization message:', error);
+        }
+      }
+    );
+  }
+
+  private async summarizeEmail(emailId: string, userId: string): Promise<void> {
+    try {
+      const emailRepository = AppDataSource.getRepository(EmailLog);
+      const userRepository = AppDataSource.getRepository(User);
+
+      const email = await emailRepository.findOne({ where: { id: emailId } });
+      const user = await userRepository.findOne({ where: { id: userId } });
+
+      if (!email || !user) {
+        logger.error(`Email or user not found: ${emailId}, ${userId}`);
+        return;
+      }
+
+      // Check cache
+      const cacheKey = `summary:${email.messageId}`;
+      const cached = await RedisClient.get(cacheKey);
+      
+      if (cached) {
+        email.summary = cached;
+        email.status = EmailStatus.SUMMARIZED;
+        email.processedAt = new Date();
+        await emailRepository.save(email);
+        
+        await this.queueWhatsAppNotification(email, userId);
+        return;
+      }
+
+      logger.info(`Summarizing email ${emailId}`);
+
+      // Update status
+      email.status = EmailStatus.PROCESSING;
+      await emailRepository.save(email);
+
+      const summaryLength = user.preferences?.summaryLength || 'medium';
+      const summary = await this.generateSummary(
+        email.subject,
+        email.bodyText || email.snippet,
+        summaryLength
+      );
+
+      // Update email with summary
+      email.summary = summary;
+      email.status = EmailStatus.SUMMARIZED;
+      email.processedAt = new Date();
+      await emailRepository.save(email);
+
+      // Cache summary
+      await RedisClient.set(cacheKey, summary, 3600 * 24); // 24 hours
+
+      // Queue WhatsApp notification
+      await this.queueWhatsAppNotification(email, userId);
+
+      logger.info(`Email ${emailId} summarized successfully`);
+    } catch (error) {
+      logger.error(`Error summarizing email ${emailId}:`, error);
+      
+      // Mark as failed
+      const emailRepository = AppDataSource.getRepository(EmailLog);
+      await emailRepository.update(emailId, { status: EmailStatus.FAILED });
+    }
+  }
+
+  private async generateSummary(
+    subject: string,
+    body: string,
+    length: 'short' | 'medium' | 'long' = 'medium'
+  ): Promise<string> {
+    const lengthInstructions = {
+      short: 'in 1-2 sentences',
+      medium: 'in 2-4 sentences',
+      long: 'in a detailed paragraph',
+    };
+
+    const prompt = `Summarize the following email ${lengthInstructions[length]}. Focus on the main points, key information, and any action items.
+
+Subject: ${subject}
+
+Body:
+${body.substring(0, 4000)}
+
+Summary:`;
+
+    try {
+      if (this.openai) {
+        const completion = await this.openai.chat.completions.create({
+          model: config.openai.model,
+          messages: [
+            {
+              role: 'system',
+              content: 'You are a helpful assistant that summarizes emails concisely and accurately.',
+            },
+            { role: 'user', content: prompt },
+          ],
+          max_tokens: 300,
+          temperature: 0.5,
+        });
+
+        return completion.choices[0]?.message?.content?.trim() || 'Could not generate summary';
+      } else if (this.anthropic) {
+        const message = await this.anthropic.messages.create({
+          model: config.anthropic.model,
+          max_tokens: 300,
+          messages: [{ role: 'user', content: prompt }],
+        });
+
+        const content = message.content[0];
+        return content.type === 'text' ? content.text.trim() : 'Could not generate summary';
+      }
+    } catch (error) {
+      logger.error('Error generating summary with AI:', error);
+      // Fallback to simple extraction
+      return this.simpleSummary(subject, body);
+    }
+
+    return 'Could not generate summary';
+  }
+
+  private simpleSummary(subject: string, body: string): string {
+    const sentences = body.split(/[.!?]+/).filter((s) => s.trim().length > 20);
+    const topSentences = sentences.slice(0, 3).join('. ').trim();
+    return `${subject}. ${topSentences}`;
+  }
+
+  private async generateDraft(
+    emailId: string,
+    userId: string,
+    context: string
+  ): Promise<void> {
+    try {
+      const emailRepository = AppDataSource.getRepository(EmailLog);
+      const email = await emailRepository.findOne({ where: { id: emailId } });
+
+      if (!email) {
+        logger.error(`Email not found: ${emailId}`);
+        return;
+      }
+
+      logger.info(`Generating draft response for email ${emailId}`);
+
+      const prompt = `Generate a professional email response to the following email. ${
+        context ? `Context: ${context}` : ''
+      }
+
+Subject: ${email.subject}
+
+Original Email:
+${email.bodyText || email.snippet}
+
+Draft Response:`;
+
+      let draft = '';
+
+      if (this.openai) {
+        const completion = await this.openai.chat.completions.create({
+          model: config.openai.model,
+          messages: [
+            {
+              role: 'system',
+              content: 'You are a professional email assistant. Generate clear, concise, and polite email responses.',
+            },
+            { role: 'user', content: prompt },
+          ],
+          max_tokens: 500,
+          temperature: 0.7,
+        });
+
+        draft = completion.choices[0]?.message?.content?.trim() || '';
+      } else if (this.anthropic) {
+        const message = await this.anthropic.messages.create({
+          model: config.anthropic.model,
+          max_tokens: 500,
+          messages: [{ role: 'user', content: prompt }],
+        });
+
+        const content = message.content[0];
+        draft = content.type === 'text' ? content.text.trim() : '';
+      }
+
+      email.draftResponse = draft;
+      await emailRepository.save(email);
+
+      logger.info(`Draft response generated for email ${emailId}`);
+    } catch (error) {
+      logger.error(`Error generating draft for email ${emailId}:`, error);
+    }
+  }
+
+  private async queueWhatsAppNotification(email: EmailLog, userId: string): Promise<void> {
+    await RabbitMQConnection.publishToQueue(config.rabbitmq.queues.whatsapp, {
+      type: 'send_notification',
+      emailId: email.id,
+      userId,
+      from: email.from,
+      subject: email.subject,
+      summary: email.summary,
+      priority: email.priority,
+    });
+
+    logger.info(`WhatsApp notification queued for email ${email.id}`);
+  }
+
+  async shutdown(): Promise<void> {
+    logger.info('Shutting down AI Summarizer Service...');
+    await DatabaseConnection.close();
+    await RedisClient.disconnect();
+    await RabbitMQConnection.close();
+    process.exit(0);
+  }
+}
+
+const service = new AISummarizerService();
+service.start();
+
+process.on('SIGTERM', () => service.shutdown());
+process.on('SIGINT', () => service.shutdown());
+
+export default service;
